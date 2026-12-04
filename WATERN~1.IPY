@@ -1,0 +1,293 @@
+{
+ "cells": [
+  {
+   "cell_type": "code",
+   "execution_count": 2,
+   "id": "b07843c9",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "WARNING:tensorflow:TensorFlow GPU support is not available on native Windows for TensorFlow >= 2.11. Even if CUDA/cuDNN are installed, GPU will not be used. Please use WSL2 or the TensorFlow-DirectML plugin.\n",
+      "TensorFlow 2.22.0-rc0 | GPUs: []\n"
+     ]
+    }
+   ],
+   "source": [
+    "import os, glob, time\n",
+    "import cv2\n",
+    "import numpy as np\n",
+    "import matplotlib.pyplot as plt\n",
+    "import tensorflow as tf\n",
+    "from tensorflow import keras\n",
+    "from tensorflow.keras import layers\n",
+    "print('TensorFlow', tf.__version__, '| GPUs:', tf.config.list_physical_devices('GPU'))\n",
+    "IMG_EXT = ('.png', '.jpg', '.jpeg', '.bmp')"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "c002",
+   "metadata": {},
+   "source": [
+    "## Preprocessing: white balance, contrast (CLAHE), gamma"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "c003",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "\n",
+    "_CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))\n",
+    "\n",
+    "\n",
+    "def white_balance(rgb01: np.ndarray) -> np.ndarray:\n",
+    "    r, g, b = rgb01[..., 0], rgb01[..., 1], rgb01[..., 2]\n",
+    "    mr, mg, mb = r.mean(), g.mean(), b.mean()\n",
+    "    r = r + (mg - mr) * (1.0 - r) * g      \n",
+    "    mr = max(float(r.mean()), 1e-6)\n",
+    "    gray = (mr + mg + mb) / 3.0\n",
+    "    out = np.stack([r * gray / mr, g * gray / max(mg, 1e-6), b * gray / max(mb, 1e-6)], -1)\n",
+    "    return np.clip(out, 0.0, 1.0).astype(np.float32)\n",
+    "\n",
+    "\n",
+    "def contrast_enhance(rgb_u8: np.ndarray) -> np.ndarray:\n",
+    "    lab = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2LAB)\n",
+    "    lab[..., 0] = _CLAHE.apply(lab[..., 0])\n",
+    "    return cv2.cvtColor(lab, cv2.COLOR_LAB2RGB).astype(np.float32) / 255.0\n",
+    "\n",
+    "\n",
+    "def gamma_correct(rgb01: np.ndarray, gamma: float = 0.7) -> np.ndarray:\n",
+    "    return np.power(rgb01, gamma).astype(np.float32)\n",
+    "\n",
+    "\n",
+    "def make_inputs(rgb_u8: np.ndarray):\n",
+    "    raw = rgb_u8.astype(np.float32) / 255.0\n",
+    "    return raw, white_balance(raw), contrast_enhance(rgb_u8), gamma_correct(raw)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "c004",
+   "metadata": {},
+   "source": [
+    "## Water-Net model"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "c005",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "def _conv(x, filters, k, act, name):\n",
+    "    return layers.Conv2D(filters, k, padding=\"same\", activation=act, name=name,\n",
+    "                         kernel_initializer=keras.initializers.TruncatedNormal(stddev=0.02),\n",
+    "                         bias_initializer=\"zeros\")(x)\n",
+    "\n",
+    "\n",
+    "def build_waternet() -> keras.Model:\n",
+    "    raw = keras.Input((None, None, 3), name=\"raw\")\n",
+    "    wb = keras.Input((None, None, 3), name=\"wb\")\n",
+    "    ce = keras.Input((None, None, 3), name=\"ce\")\n",
+    "    gc = keras.Input((None, None, 3), name=\"gc\")\n",
+    "\n",
+    "    x = layers.Concatenate(name=\"cat_all\")([raw, wb, ce, gc])\n",
+    "    x = _conv(x, 128, 7, \"relu\", \"conv2wb_1\")\n",
+    "    x = _conv(x, 128, 5, \"relu\", \"conv2wb_2\")\n",
+    "    x = _conv(x, 128, 3, \"relu\", \"conv2wb_3\")\n",
+    "    x = _conv(x, 64, 1, \"relu\", \"conv2wb_4\")\n",
+    "    x = _conv(x, 64, 7, \"relu\", \"conv2wb_5\")\n",
+    "    x = _conv(x, 64, 5, \"relu\", \"conv2wb_6\")\n",
+    "    x = _conv(x, 64, 3, \"relu\", \"conv2wb_7\")\n",
+    "    conf = _conv(x, 3, 3, \"sigmoid\", \"conv2wb_77\")\n",
+    "    c_wb, c_ce, c_gc = (layers.Lambda(lambda t, i=i: t[..., i:i + 1], name=f\"conf_{n}\")(conf)\n",
+    "                        for i, n in enumerate((\"wb\", \"ce\", \"gc\")))\n",
+    "\n",
+    "    def refiner(other, names, tag):\n",
+    "        y = layers.Concatenate(name=f\"cat_{tag}\")([raw, other])\n",
+    "        y = _conv(y, 32, 7, \"relu\", names[0])\n",
+    "        y = _conv(y, 32, 5, \"relu\", names[1])\n",
+    "        return _conv(y, 3, 3, \"relu\", names[2])\n",
+    "\n",
+    "    r_wb = refiner(wb, (\"conv2wb_9\", \"conv2wb_10\", \"conv2wb_11\"), \"wb\")\n",
+    "    r_ce = refiner(ce, (\"conv2wb_99\", \"conv2wb_100\", \"conv2wb_111\"), \"ce\")\n",
+    "    r_gc = refiner(gc, (\"conv2wb_999\", \"conv2wb_1000\", \"conv2wb_1111\"), \"gc\")\n",
+    "\n",
+    "    out = layers.Add(name=\"fuse\")([layers.Multiply()([r_wb, c_wb]),\n",
+    "                                   layers.Multiply()([r_ce, c_ce]),\n",
+    "                                   layers.Multiply()([r_gc, c_gc])])\n",
+    "    return keras.Model([raw, wb, ce, gc], out, name=\"water_net\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "c006",
+   "metadata": {},
+   "source": [
+    "## Weights I/O"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "c007",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "def load_tf1_checkpoint(model, path):\n",
+    "    if os.path.isdir(path):\n",
+    "        path = tf.train.latest_checkpoint(path)\n",
+    "    reader = tf.train.load_checkpoint(path)\n",
+    "    for layer in model.layers:\n",
+    "        if isinstance(layer, layers.Conv2D):\n",
+    "            w = reader.get_tensor(f\"main_branch/{layer.name}/w\")\n",
+    "            b = reader.get_tensor(f\"main_branch/{layer.name}/biases\")\n",
+    "            layer.set_weights([w, b])\n",
+    "    print(\"loaded TF1 checkpoint\", path)\n",
+    "\n",
+    "\n",
+    "def load_weights_any(model, path):\n",
+    "    if path.endswith((\".h5\", \".keras\")):\n",
+    "        model.load_weights(path)\n",
+    "    else:\n",
+    "        load_tf1_checkpoint(model, path)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "c008",
+   "metadata": {},
+   "source": [
+    "## Configuration"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "c009",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "WEIGHTS    = r\"C:\\Users\\anura\\OneDrive\\Documents\\DIP\\DIP Project\\WaterNet_model\\ckpt\\last.weights.h5\"  \n",
+    "INPUT_DIR  = r\"C:\\Users\\anura\\OneDrive\\Documents\\DIP\\DIP Project\\Water-Net_model\\test_real\"\n",
+    "OUTPUT_DIR = r\"C:\\Users\\anura\\OneDrive\\Documents\\DIP\\DIP Project\\WaterNet_model\\results\"\n",
+    "RESIZE     = 0                     "
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "c010",
+   "metadata": {},
+   "source": [
+    "## Load model"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 11,
+   "id": "c011",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "WARNING:tensorflow:From C:\\Users\\anura\\AppData\\Roaming\\Python\\Python314\\site-packages\\keras\\src\\backend\\tensorflow\\ops\\core.py:236: The name tf.placeholder is deprecated. Please use tf.compat.v1.placeholder instead.\n",
+      "\n"
+     ]
+    }
+   ],
+   "source": [
+    "model = build_waternet()\n",
+    "load_weights_any(model, WEIGHTS)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "c012",
+   "metadata": {},
+   "source": [
+    "## Enhance every image in the folder"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "c013",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "def list_images(d):\n",
+    "    return sorted(os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(IMG_EXT))\n",
+    "\n",
+    "def enhance(rgb_u8):\n",
+    "    x = [t[None] for t in make_inputs(rgb_u8)]\n",
+    "    y = model.predict_on_batch(x)[0]\n",
+    "    return (np.clip(y, 0, 1) * 255 + 0.5).astype(np.uint8)\n",
+    "\n",
+    "os.makedirs(OUTPUT_DIR, exist_ok=True)\n",
+    "pairs = []\n",
+    "for f in list_images(INPUT_DIR):\n",
+    "    bgr = cv2.imread(f, cv2.IMREAD_COLOR)\n",
+    "    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)\n",
+    "    if RESIZE:\n",
+    "        rgb = cv2.resize(rgb, (RESIZE, RESIZE), interpolation=cv2.INTER_AREA)\n",
+    "    out = enhance(rgb)\n",
+    "    name = os.path.splitext(os.path.basename(f))[0] + '.png'\n",
+    "    cv2.imwrite(os.path.join(OUTPUT_DIR, name), cv2.cvtColor(out, cv2.COLOR_RGB2BGR))\n",
+    "    pairs.append((name, rgb, out))\n",
+    "print(f'enhanced {len(pairs)} images -> {OUTPUT_DIR}/')"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "c014",
+   "metadata": {},
+   "source": [
+    "## Before / after"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "c015",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "for name, a_, b_ in pairs[:6]:\n",
+    "    fig, ax = plt.subplots(1, 2, figsize=(10, 4))\n",
+    "    ax[0].imshow(a_); ax[0].set_title('input: ' + name); ax[1].imshow(b_); ax[1].set_title('enhanced')\n",
+    "    for x_ in ax: x_.axis('off')\n",
+    "    plt.show()"
+   ]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "codemirror_mode": {
+    "name": "ipython",
+    "version": 3
+   },
+   "file_extension": ".py",
+   "mimetype": "text/x-python",
+   "name": "python",
+   "nbconvert_exporter": "python",
+   "pygments_lexer": "ipython3",
+   "version": "3.14.6"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
