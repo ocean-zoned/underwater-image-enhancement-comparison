@@ -94,35 +94,3 @@ change the split later, delete `results/split.json`.
 | `runtime.csv` | seconds per image per method |
 | `per_image_*.csv` | every metric for every image |
 | `figures/fig1…fig8` | comparison grid, weight maps, metrics, per-category, tuning heatmap, A-vs-B scatter, failure cases, Challenging-60 |
-
-## Notes for the report
-
-**See `METHODS_AND_REFERENCES.md`** for why each stage exists, why it sits
-where it does, the decision rules, report-ready wording, and full references.
-
-
-- **References are not ground truth.** UIEB references were chosen by
-  volunteers from the outputs of existing methods. PSNR/SSIM therefore
-  measure agreement with those choices; UIQM/UCIQE (no-reference) are
-  reported as an independent view, and are the only option on
-  Challenging-60. Say this in the report.
-- **Metric conventions.** All metrics are computed on 8-bit images.
-  UIQM/UCIQE implementations differ slightly between papers, so compare
-  numbers within your own table, not against values quoted elsewhere.
-- **Categories** (`low-light`, `hazy`, `greenish`, `bluish`, `blue-green`,
-  `mild`) come from simple rules on channel means and luminance
-  (`uie/data.py: categorize`). Skim `categories.csv`; adjust thresholds if
-  some labels look wrong.
-- **Ablation** runs at a 512-pixel long side for speed, so its absolute
-  numbers differ slightly from `summary_test`; compare rows within it.
-
-### Suggested report structure
-
-1. Problem (your proposal's table of degradations).
-2. Methods A, B, C, with the weight-map figure (fig2) as the centrepiece:
-   hand-crafted weights vs Water-Net's learned confidence maps.
-3. Setup: split, tuning protocol (fig5), metrics and the reference caveat.
-4. Results: summary table + fig3, Challenging-60, runtime.
-5. Analysis: per-category (fig4), A vs B per image (fig6), ablation table,
-   failure cases (fig7).
-6. Conclusion: where classical methods are enough, and where learning helps.
